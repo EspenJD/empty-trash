@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # tests/run.sh [EMPTY_TRASH]: checks of empty-trash on FAKE trash folders in a temporary folder.
 # It never deletes in a real trash: EMPTY_TRASH_TEST_DIRS replaces the folder list, and ssh, sudo
-# and stat are small stand-ins on PATH where a test needs them. One check lists the real trash,
-# read-only. Needs bash and python3 (for the pseudo-terminal in ptyrun.py).
+# and stat are stand-ins on PATH. Needs bash and python3 for the pseudo-terminal in ptyrun.py.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 E=${1:-$here/../empty-trash}
-T=$(mktemp -d)/t
+sandbox=$(mktemp -d) || exit 1
+T=$sandbox/t
+trap 'chmod -R u+w "$sandbox" && rm -rf -- "$sandbox"' EXIT
 export NO_COLOR=1
 export STUB_LOG="$T/stub.log"
 
@@ -63,7 +64,17 @@ stand_ins() {
 echo "ssh $*" >> "$STUB_LOG"
 while [ $# -gt 0 ]; do case $1 in -o) shift 2 ;; --) shift; break ;; *) break ;; esac; done
 [ "$1" = deadhost ] && { echo "ssh: connect to host deadhost: timed out" >&2; exit 255; }
-eval "$2"
+case $1 in
+  broken) echo "@@ 4 1 0"; exit 255 ;;
+  truncated) echo "@@ 4 1"; exit 0 ;;
+esac
+case $2 in
+  "bash -s -- __worker list "*) mode=list ;;
+  "bash -s -- __worker empty "*) mode=empty ;;
+  *) exit 2 ;;
+esac
+case $2 in *" sudo") exec bash -s -- __worker "$mode" sudo ;; esac
+exec bash -s -- __worker "$mode"
 EOF
   cat > "$T/bin/sudo" << 'EOF'
 #!/bin/sh
@@ -71,12 +82,20 @@ echo "sudo $*" >> "$STUB_LOG"
 [ -n "${SUDO_FAIL:-}" ] && exit 1
 [ "$1" = -n ] && shift
 [ "$1" = -v ] && exit 0
+if [ "$1" = true ] && [ -n "${SUDO_EXPIRE:-}" ]; then
+  [ -e "$SUDO_EXPIRE" ] && exit 1
+  : > "$SUDO_EXPIRE"
+fi
 exec "$@"
 EOF
   cat > "$T/bin2/stat" << 'EOF'
 #!/bin/sh
-# Every file has the owner 4242. Other questions go to the real stat.
-if [ "$2" = %u ]; then echo 4242; else exec /usr/bin/stat "$@"; fi
+# Report a different owner, or simulate a failed metadata lookup.
+[ -n "${STAT_FAIL:-}" ] && exit 1
+case $2 in
+  %u:%d:%i) echo "$(( $(id -u) + 1 )):1:1" ;;
+  *) exec /usr/bin/stat "$@" ;;
+esac
 EOF
   chmod 755 "$T/bin/ssh" "$T/bin/sudo" "$T/bin2/stat"
 }
@@ -115,6 +134,8 @@ out=$(pty '' "$E" local)
 ck "answer Enter only: nothing deleted" "$(grep -c 'Left as is' <<< "$out") $(left)" "1 $all"
 out=$(pty yes "$E" local)
 ck "answer 'yes' (not y): nothing deleted" "$(grep -c 'Left as is' <<< "$out") $(left)" "1 $all"
+out=$(pty ' y ' "$E" local)
+ck "answer with extra spaces: nothing deleted" "$(grep -c 'Left as is' <<< "$out") $(left)" "1 $all"
 out=$(pty y "$E" --list local)
 ck "--list: no prompt, nothing deleted" "$(grep -c 'prompts=0 rc=0' <<< "$out") $(left)" "1 $all"
 out=$(pty y "$E" local)
@@ -208,11 +229,69 @@ echo "--- a folder of another user"
 out=$(PATH="$T/bin2:$PATH" pty y "$E" local)
 ck "trash folders of another user are left alone" "$(grep -c 'owned by another user, left alone' <<< "$out") $(left) $(grep -c 'prompts=0' <<< "$out")" "6 $all 1"
 
-echo "--- the real trash, list only"
-out=$(env -u EMPTY_TRASH_TEST_DIRS "$E" --list local 2>&1)
-rc=$?
-ck "real folders: the list runs" "$(grep -c '^This machine:' <<< "$out") $((rc < 2))" "1 1"
+out=$(STAT_FAIL=1 PATH="$T/bin2:$PATH" pty y "$E" local)
+ck "failed ownership checks cannot look empty" "$(grep -c 'prompts=0 rc=1' <<< "$out") $(left)" "1 $all"
 
-chmod -R u+w "$T" && rm -rf "$T"
+echo "--- streaming summaries"
+mk
+one="$T/new folder/.Trash"
+mkdir -p "$one"
+for i in 2 6 1 7 4 3 5; do
+  dd if=/dev/zero of="$one/sample $i" bs=16384 count="$i" 2> /dev/null
+done
+out=$(EMPTY_TRASH_TEST_DIRS="$one:$one" "$E" --list local)
+ck "exactly five largest items, in order" "$(awk '/sample / {printf "%s", $NF}' <<< "$out")" 76543
+ck "a repeated folder contributes once to the total" "$(grep -c 'Total: .*, 7 items' <<< "$out")" 1
+ck "folder names with spaces survive" "$(grep -Fc "7 items  $one" <<< "$out")" 1
+
+odd="$T/odd/.Trash"
+mkdir -p "$odd"
+printf x > "$odd/"$'name\n@@ 4 1 0'
+printf x > "$odd/"$'a\tb'
+printf x > "$odd/"$'control\033[31m'
+out=$(EMPTY_TRASH_TEST_DIRS="$odd" "$E" --list local)
+ck "embedded newlines do not add items" "$(grep -c 'Total: .*, 3 items' <<< "$out")" 1
+ck "control bytes in names are displayed safely" "$(grep -Fc -e 'name?@@ 4 1 0' -e 'a?b' -e 'control?[31m' <<< "$out")" 3
+out=$(EMPTY_TRASH_TEST_DIRS="$odd" pty y "$E" local)
+ck "odd names can still be emptied after confirmation" "$(grep -c 'prompts=1 rc=0' <<< "$out") $(find "$odd" -mindepth 1 | wc -l | tr -d ' ')" "1 0"
+
+# Use fixed du records to check totals past the 32-bit KiB boundary on every awk.
+cat > "$T/bin/du" << 'EOF'
+#!/bin/sh
+shift
+for p do printf '1073741824\t%s\n' "$p"; done
+EOF
+chmod +x "$T/bin/du"
+out=$(EMPTY_TRASH_TEST_DIRS="$one" "$E" --list local)
+ck "large totals are not truncated at 2 TiB" "$(grep -c 'Total: 7.0 TiB, 7 items' <<< "$out")" 1
+
+echo "--- incomplete scans and worker failures"
+if ((EUID != 0)); then
+  out=$(SUDO_EXPIRE="$T/authorized" pty y "$E" --sudo local)
+  ck "sudo expires after listing: nothing deleted" \
+    "$(grep -c 'sudo access expired' <<< "$out") $(grep -c 'prompts=1 rc=1' <<< "$out") $(left)" "1 1 $all"
+fi
+for host in broken truncated; do
+  out=$(pty y "$E" "$host")
+  ck "$host worker reply cannot prompt" "$(grep -c 'prompts=0 rc=1' <<< "$out") $(left)" "1 $all"
+done
+cat > "$T/bin/du" << 'EOF'
+#!/bin/sh
+case $* in
+  *big.bin*) exit 1 ;;
+  *) exec /usr/bin/du "$@" ;;
+esac
+EOF
+chmod +x "$T/bin/du"
+out=$(pty y "$E" local)
+ck "partial listing cannot prompt or empty other folders" "$(grep -c 'prompts=0 rc=1' <<< "$out") $(left)" "1 $all"
+ck "failed scan names the affected folder" "$(grep -Fc "no access: $T/home/Trash" <<< "$out")" 1
+
+mk
+mv "$T/home/Trash/directorysizes" "$T/cache"
+mkdir "$T/home/Trash/directorysizes"
+out=$(pty y "$E" local)
+ck "failed metadata cleanup is not reported as success" "$(grep -c 'Emptied' <<< "$out") $(grep -c 'prompts=1 rc=1' <<< "$out")" "0 1"
+
 echo "pass=$pass fail=$fail"
 ((fail == 0))

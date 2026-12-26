@@ -15,7 +15,7 @@
 # with # is a comment.
 #
 # The command deletes only after you type "y" at a terminal. Without a terminal on stdin it only
-# lists, and there is no --yes option: a script or an AI agent that runs it gets a list.
+# lists. There is no --yes option. A program controlling a terminal can still answer.
 #
 # https://github.com/EspenJD/empty-trash (MIT License)
 set -uo pipefail
@@ -28,20 +28,21 @@ SELF=${BASH_SOURCE[0]:-}
 use_sudo=0
 run() { if ((use_sudo)); then sudo -n "$@"; else "$@"; fi; }
 
-human() {
-  awk -v k="$1" 'BEGIN {
-    split("KiB MiB GiB TiB", u, " "); i = 1
-    while (k >= 1024 && i < 4) { k /= 1024; i++ }
-    printf((i == 1 ? "%d %s" : "%.1f %s"), k, u[i])
+# Use the same units in the streaming summary and the confirmation prompt.
+size_awk='
+  function human(k,    i, u) {
+    split("KiB MiB GiB TiB", u, " ")
+    for (i = 1; k >= 1024 && i < 4; i++) k /= 1024
+    return sprintf((i == 1 ? "%.0f %s" : "%.1f %s"), k, u[i])
   }'
-}
-
+human() { LC_ALL=C awk -v k="$1" "$size_awk"' BEGIN { print human(k) }'; }
 items() { if (($1 == 1)); then echo "1 item"; else echo "$1 items"; fi; }
 
-# GNU and BSD stat use different options for a format.
-if stat -c %u / > /dev/null 2>&1; then STAT=(stat -c); else STAT=(stat -f); fi
-owner() { run "${STAT[@]}" %u "$1" 2> /dev/null; }
-dir_id() { run "${STAT[@]}" %d:%i "$1" 2> /dev/null; }
+# stat reads ownership and the device/inode pair together. No probe on --help or --version.
+case $OSTYPE in
+  darwin*) STAT=(stat -f) ;;
+  *)       STAT=(stat -c) ;;
+esac
 
 # Linux: the mount points that can hold a trash folder, one per line.
 mounts() {
@@ -72,7 +73,7 @@ candidates() {
   fi
   local ids=$UID id m
   ((use_sudo)) && ids="$UID 0"
-  if [[ $(uname -s) == Darwin ]]; then
+  if [[ $OSTYPE == darwin* ]]; then
     printf '%s\n' "$HOME/.Trash" "$HOME/Library/Mobile Documents/.Trash"
     ((use_sudo)) && printf '%s\n' /var/root/.Trash
     for m in /Volumes/*; do
@@ -94,17 +95,27 @@ RE_FLAT='(/\.Trash|/\.Trashes/[0-9]+)$'
 RE_XDG='(/Trash|/\.Trash-[0-9]+|/\.Trash/[0-9]+)$'
 RE_SHARED='/\.Trash/[0-9]+$'
 RE_HOST='^[A-Za-z0-9_][A-Za-z0-9._@-]*$'
-RE_ANSWER='^[0-9]+( [0-9]+)+$'
+RE_LIST='^[0-9]+ [0-9]+ [01]$'
+RE_EMPTY='^[0-9]+ [01]$'
 is_trash() { [[ $1 =~ $RE_FLAT || $1 =~ $RE_XDG ]]; }
-layout() { if [[ $1 =~ $RE_FLAT ]]; then echo flat; else echo xdg; fi; }
 
 # Prints "ok<TAB>folder" for each trash folder that is safe to work on, and "note<TAB>text" for
-# each folder that is left alone.
+# each folder left alone. An ownership lookup failure is an error, not an empty folder.
 valid_dirs() {
-  local d own id seen=$'\n'
+  local d own id meta seen=$'\n'
   candidates | while IFS= read -r d; do
     [[ -n $d ]] || continue
-    run test -d "$d" 2> /dev/null || continue
+    # Most mount points have no trash. Avoid spawning sudo for a negative
+    # lookup if we can search the parent ourselves.
+    if [[ ! -d $d ]]; then
+      ((use_sudo)) || continue
+      [[ -x ${d%/*} ]] && continue
+      # On Linux the shared .Trash parent may itself be absent.
+      if [[ $d =~ $RE_SHARED && ! -d ${d%/*} && -x ${d%/.Trash/*}/ ]]; then
+        continue
+      fi
+      run test -d "$d" 2> /dev/null || continue
+    fi
     if ! is_trash "$d"; then
       printf 'note\tnot a trash folder, left alone: %s\n' "$d"
       continue
@@ -113,97 +124,117 @@ valid_dirs() {
       printf 'note\ta symbolic link, left alone: %s\n' "$d"
       continue
     fi
-    own=$(owner "$d")
+    if ! meta=$(run "${STAT[@]}" '%u:%d:%i' "$d" 2> /dev/null) || [[ $meta != *:*:* ]]; then
+      printf 'error\tcannot check ownership, left alone: %s\n' "$d"
+      continue
+    fi
+    own=${meta%%:*}
+    id=${meta#*:}
     if [[ $own != "$UID" && $own != 0 ]]; then
       printf 'note\towned by another user, left alone: %s\n' "$d"
       continue
     fi
-    id=$(dir_id "$d")
-    [[ -n $id ]] || id=$d
     case $seen in *$'\n'"$id"$'\n'*) continue ;; esac
     seen+="$id"$'\n'
     printf 'ok\t%s\n' "$d"
   done
 }
 
-# Runs find on the top-level items of trash folder $1. More arguments go to find.
+# Run one find for both XDG item directories. Never use a symlink as a search root.
 find_items() {
-  local d=$1 s
+  local d=$1 s roots=()
   shift
-  if [[ $(layout "$d") == flat ]]; then
+  if [[ $d =~ $RE_FLAT ]]; then
     run find "$d" -mindepth 1 -maxdepth 1 ! -name .DS_Store "$@" 2> /dev/null
-  else
-    for s in files expunged; do
-      run test -d "$d/$s" 2> /dev/null && run find "$d/$s" -mindepth 1 -maxdepth 1 "$@" 2> /dev/null
-    done
+    return
   fi
-  return 0
+  run test -r "$d" && run test -x "$d" || return 1
+  for s in files expunged; do
+    run test -d "$d/$s" 2> /dev/null || continue
+    run test -L "$d/$s" 2> /dev/null || roots+=("$d/$s")
+  done
+  ((${#roots[@]})) || return 0
+  run find "${roots[@]}" -mindepth 1 -maxdepth 1 "$@" 2> /dev/null
 }
 
-# macOS answers "Operation not permitted" for the trash when the terminal app has no Full Disk
-# Access. An unreadable folder must not look like an empty one.
-readable() {
-  local s
-  run ls -A "$1" > /dev/null 2>&1 || return 1
-  [[ $(layout "$1") == flat ]] && return 0
-  for s in files expunged; do
-    run test -d "$1/$s" 2> /dev/null || continue
-    run ls -A "$1/$s" > /dev/null 2>&1 || return 1
-  done
-  return 0
+# Keep just the five largest entries as du runs. A continuation of a filename
+# containing a newline cannot contain a slash. It belongs to the preceding row.
+summarize() {
+  LC_ALL=C awk "$size_awk"'
+    function keep(    i) {
+      if (!n) return
+      total += k
+      # Insert by descending size, then descending path for ties.
+      for (i = (n < 6 ? n : 6); i > 1; i--) {
+        if (k < size[i-1] || (k == size[i-1] && path <= name[i-1])) break
+        if (i <= 5) { size[i] = size[i-1]; name[i] = name[i-1] }
+      }
+      if (i <= 5) { size[i] = k; name[i] = path }
+    }
+    /^[0-9]+\t.*\// {
+      keep()
+      n++
+      k = $1 + 0
+      path = substr($0, index($0, "\t") + 1)
+      next
+    }
+    { path = path "?" $0 }
+    END {
+      keep()
+      printf "%.0f %.0f\n", total, n
+      if (!n) exit
+      printf "  %10s  %12s  %s\n", human(total), n (n == 1 ? " item" : " items"), ENVIRON["TRASH_DIR"]
+      for (i = 1; i <= n && i <= 5; i++) {
+        sub(/^.*\//, "", name[i])
+        gsub(/[[:cntrl:]]/, "?", name[i])
+        printf "  %24s  %s\n", human(size[i]), name[i]
+      }
+    }'
 }
 
 empty_dir() {
-  local d=$1 s del=(rm -rf)
-  # Do not go into another filesystem that is mounted below an item.
-  if rm -f --one-file-system 2> /dev/null; then
-    del=(rm -rf --one-file-system)
-  elif rm -fx 2> /dev/null; then
-    del=(rm -rfx)
+  local d=$1 s failed=0
+  shift
+  if [[ $d =~ $RE_FLAT ]]; then
+    run find "$d" -mindepth 1 -maxdepth 1 -exec "$@" -- {} + 2> /dev/null
+    return
   fi
-  if [[ $(layout "$d") == flat ]]; then
-    run find "$d" -mindepth 1 -maxdepth 1 -exec "${del[@]}" -- {} + 2> /dev/null
-  else
-    for s in files info expunged; do
-      run test -d "$d/$s" 2> /dev/null || continue
-      run test -L "$d/$s" 2> /dev/null && continue
-      run find "$d/$s" -mindepth 1 -maxdepth 1 -exec "${del[@]}" -- {} + 2> /dev/null
-    done
-    run rm -f -- "$d/directorysizes" 2> /dev/null
-  fi
-  return 0
+  for s in files info expunged; do
+    run test -d "$d/$s" 2> /dev/null || continue
+    run test -L "$d/$s" 2> /dev/null && continue
+    run find "$d/$s" -mindepth 1 -maxdepth 1 -exec "$@" -- {} + 2> /dev/null || failed=1
+  done
+  run rm -f -- "$d/directorysizes" 2> /dev/null || failed=1
+  return "$failed"
 }
 
 # The last line of each worker answer starts with "@@": numbers for the driver.
 worker_list() {
-  local kind d out n kib k p total_kib=0 total_items=0 denied=0
+  local kind d out n kib total_kib=0 total_items=0 denied=0
   if ((use_sudo)) && ! sudo -n true 2> /dev/null; then
     echo "  sudo needs a password here: this run goes on without sudo."
     use_sudo=0
     denied=1
   fi
   while IFS=$'\t' read -r kind d; do
-    if [[ $kind == note ]]; then
+    if [[ $kind != ok ]]; then
+      [[ $kind == error ]] && denied=1
       echo "  $d"
       continue
     fi
-    if ! readable "$d"; then
-      echo "  no access: $d"
-      [[ $(uname -s) == Darwin ]] &&
-        echo "    Give the terminal app Full Disk Access (System Settings > Privacy & Security)."
+    if ! out=$(find_items "$d" -exec du -sxk {} + | TRASH_DIR="$d" summarize); then
+      echo "  no access: $d (could not finish listing)"
+      [[ $OSTYPE == darwin* ]] &&
+        echo "    Check Full Disk Access for the terminal app (System Settings > Privacy & Security)."
       denied=1
       continue
     fi
-    out=$(find_items "$d" -exec du -sxk {} +)
-    [[ -n $out ]] || continue
-    n=$(grep -c . <<< "$out")
-    kib=$(awk -F'\t' '{ s += $1 } END { printf "%d", s }' <<< "$out")
+    read -r kib n <<< "$out"
+    [[ $kib =~ ^[0-9]+$ && $n =~ ^[0-9]+$ ]] || return 1
+    ((n)) || continue
     total_kib=$((total_kib + kib))
     total_items=$((total_items + n))
-    printf '  %10s  %12s  %s\n' "$(human "$kib")" "$(items "$n")" "$d"
-    sort -rn <<< "$out" | head -5 | while IFS=$'\t' read -r k p; do
-      printf '  %24s  %s\n' "$(human "$k")" "${p##*/}"
-    done
+    printf '%s\n' "${out#*$'\n'}"
   done < <(valid_dirs)
   if ((total_items > 0)); then
     echo "  Total: $(human "$total_kib"), $(items "$total_items")"
@@ -214,22 +245,34 @@ worker_list() {
 }
 
 worker_empty() {
-  local kind d n left=0 denied=0 with_sudo=$use_sudo
-  if ((use_sudo)) && ! sudo -n true 2> /dev/null; then use_sudo=0; fi
+  local kind d n left=0 denied=0 with_sudo=$use_sudo del=(rm -rf)
+  if ((use_sudo)) && ! sudo -n true 2> /dev/null; then
+    echo "  sudo access expired. Run again to review the list."
+    echo "@@ 0 1"
+    return
+  fi
+  # Probe the filesystem boundary flag once per machine.
+  if rm -f --one-file-system 2> /dev/null; then
+    del=(rm -rf --one-file-system)
+  elif rm -fx 2> /dev/null; then
+    del=(rm -rfx)
+  fi
   while IFS=$'\t' read -r kind d; do
+    [[ $kind == error ]] && denied=1
     [[ $kind == ok ]] || continue
-    if ! readable "$d"; then
+    empty_dir "$d" "${del[@]}" || denied=1
+    # Count NUL terminators, so embedded newlines never inflate this count.
+    if ! n=$(find_items "$d" -print0 | LC_ALL=C tr -cd '\000' | wc -c); then
       denied=1
       continue
     fi
-    empty_dir "$d"
-    n=$(find_items "$d" -print | grep -c .)
     left=$((left + n))
   done < <(valid_dirs)
   if ((left > 0)); then
     echo "  Still there: $(items "$left") (locked, in use, or only root can delete them)."
     ((with_sudo)) || echo "  Items that only root can delete: run again with --sudo."
   fi
+  if ((denied && !left)); then echo "  Could not verify a complete cleanup."; fi
   echo "@@ $left $denied"
 }
 
@@ -376,8 +419,9 @@ ask() {
   answer=''
   while IFS= read -r line; do
     if [[ $line == '@@ '* ]]; then answer=${line#@@ }; else printf '%s\n' "$line"; fi
-  done < <(call "$@")
-  [[ $answer =~ $RE_ANSWER ]]
+  done < <(call "$@" || echo "@@ failed")
+  # A transport failure after the summary must invalidate the reply.
+  if [[ $2 == list ]]; then [[ $answer =~ $RE_LIST ]]; else [[ $answer =~ $RE_EMPTY ]]; fi
 }
 
 do_target() {
@@ -386,7 +430,10 @@ do_target() {
     where="this machine"
     printf '%sThis machine:%s\n' "$bold" "$plain"
     # sudo -v asks for the password once, so the worker's `sudo -n` calls then work.
-    if ((with_sudo && have_tty && EUID != 0)); then sudo -v || with_sudo=0; fi
+    if ((with_sudo && have_tty && EUID != 0)) && ! sudo -v; then
+      echo "  Could not authorize sudo. No changes made."
+      return 1
+    fi
   else
     where=$target
     printf '%s%s:%s\n' "$bold" "$target" "$plain"
@@ -396,20 +443,19 @@ do_target() {
     return 1
   fi
   read -r kib count denied <<< "$answer"
-  if ((list_only || count == 0)); then return "$denied"; fi
-  read -r -p "Permanently delete $(items "$count") ($(human "$kib")) on $where? [y/N] " reply
+  if ((list_only || count == 0 || denied)); then return "$denied"; fi
+  IFS= read -r -p "Permanently delete $(items "$count") ($(human "$kib")) on $where? [y/N] " reply
   if [[ $reply != y && $reply != Y ]]; then
     echo "  Left as is."
-    return "$denied"
+    return 0
   fi
   if ! ask "$target" empty "$with_sudo"; then
     echo "  no answer from $where: look at the trash there before you run this again"
     return 1
   fi
   read -r left denied <<< "$answer"
-  if ((left > 0)); then return 1; fi
+  if ((left > 0 || denied)); then return 1; fi
   echo "  Emptied."
-  return "$denied"
 }
 
 rc=0
