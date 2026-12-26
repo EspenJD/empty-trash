@@ -20,7 +20,7 @@
 # https://github.com/EspenJD/empty-trash (MIT License)
 set -uo pipefail
 
-VERSION=0.1.2
+VERSION=0.2.0
 SELF=${BASH_SOURCE[0]:-}
 
 # ---- Worker: runs on the machine that owns the trash (this one, or a host through ssh) --------

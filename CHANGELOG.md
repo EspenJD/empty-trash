@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-27
 
 - Stream disk usage and keep only the five largest entries per folder. Listing no longer sorts the
   entire trash or stores all entry names in the shell.
@@ -9,6 +9,7 @@
 - Skip the deletion prompt on incomplete scans or failed SSH replies. Report failed metadata
   cleanup and expired sudo access instead of claiming success.
 - Add a repeatable, list-only benchmark and run tests entirely on disposable folders.
+- Refresh the README with a terminal demo, installation steps and troubleshooting advice.
 
 ## 0.1.2 - 2026-11-18
 
