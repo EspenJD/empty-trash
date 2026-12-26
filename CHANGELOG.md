@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Stream disk usage and keep only the five largest entries per folder. Listing no longer sorts the
+  entire trash or stores all entry names in the shell.
+- Read ownership and folder identity together. Skip unnecessary sudo calls on mounts without trash.
+- Count filenames with embedded newlines correctly and display control characters as `?`.
+- Skip the deletion prompt on incomplete scans or failed SSH replies. Report failed metadata
+  cleanup and expired sudo access instead of claiming success.
+- Add a repeatable, list-only benchmark and run tests entirely on disposable folders.
+
 ## 0.1.2 - 2026-11-18
 
 - The GitHub account has a new name. The install command, the links and the license line use
