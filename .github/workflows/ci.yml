@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -12,20 +12,22 @@ jobs:
   test:
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
-      - name: Shell version
-        run: bash --version | head -1
-      - name: Tests on fake trash folders
-        run: tests/run.sh
+      - name: Test with the system Bash on disposable trash folders
+        run: PATH="/bin:$PATH" tests/run.sh
+      - name: Check the benchmark harness
+        run: python3 tests/benchmark.py --runs 1 empty-trash
 
   lint:
     name: ShellCheck
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - name: ShellCheck
