@@ -66,6 +66,7 @@ while [ $# -gt 0 ]; do case $1 in -o) shift 2 ;; --) shift; break ;; *) break ;;
 [ "$1" = deadhost ] && { echo "ssh: connect to host deadhost: timed out" >&2; exit 255; }
 case $1 in
   broken) echo "@@ 4 1 0"; exit 255 ;;
+  partial) printf '@@ 4 1 0\npartial'; exit 255 ;;
   truncated) echo "@@ 4 1"; exit 0 ;;
 esac
 case $2 in
@@ -156,6 +157,14 @@ if ((EUID != 0)); then
   ck "an item that cannot be deleted is reported, exit code 1" \
     "$(grep -c 'Still there: 1 item ' <<< "$out")/$(grep -c 'rc=1' <<< "$out")" "1/1"
   chmod 755 "$T/mac/.Trash/stuck"
+
+  mk
+  xdg="$T/home/Trash"
+  chmod 555 "$xdg/files"
+  out=$(pty y "$E" local)
+  ck "an undeletable item keeps its restore record" \
+    "$(grep -c 'prompts=1 rc=1' <<< "$out") $([[ -f $xdg/files/a.txt && -f $xdg/info/a.txt.trashinfo ]] && echo kept)" "1 kept"
+  chmod 755 "$xdg/files"
 fi
 
 echo "--- options"
@@ -252,6 +261,10 @@ printf x > "$odd/"$'control\033[31m'
 out=$(EMPTY_TRASH_TEST_DIRS="$odd" "$E" --list local)
 ck "embedded newlines do not add items" "$(grep -c 'Total: .*, 3 items' <<< "$out")" 1
 ck "control bytes in names are displayed safely" "$(grep -Fc -e 'name?@@ 4 1 0' -e 'a?b' -e 'control?[31m' <<< "$out")" 3
+mkdir "$odd/.DS_Store"
+echo x > "$odd/.DS_Store/valuable"
+out=$(EMPTY_TRASH_TEST_DIRS="$odd" "$E" --list local)
+ck "a directory named .DS_Store is listed" "$(grep -c '  \.DS_Store$' <<< "$out")" 1
 out=$(EMPTY_TRASH_TEST_DIRS="$odd" pty y "$E" local)
 ck "odd names can still be emptied after confirmation" "$(grep -c 'prompts=1 rc=0' <<< "$out") $(find "$odd" -mindepth 1 | wc -l | tr -d ' ')" "1 0"
 
@@ -271,7 +284,7 @@ if ((EUID != 0)); then
   ck "sudo expires after listing: nothing deleted" \
     "$(grep -c 'sudo access expired' <<< "$out") $(grep -c 'prompts=1 rc=1' <<< "$out") $(left)" "1 1 $all"
 fi
-for host in broken truncated; do
+for host in broken partial truncated; do
   out=$(pty y "$E" "$host")
   ck "$host worker reply cannot prompt" "$(grep -c 'prompts=0 rc=1' <<< "$out") $(left)" "1 $all"
 done
@@ -286,6 +299,34 @@ chmod +x "$T/bin/du"
 out=$(pty y "$E" local)
 ck "partial listing cannot prompt or empty other folders" "$(grep -c 'prompts=0 rc=1' <<< "$out") $(left)" "1 $all"
 ck "failed scan names the affected folder" "$(grep -Fc "no access: $T/home/Trash" <<< "$out")" 1
+
+# A successful delete and a verified empty folder are both required.
+for step in leftover delete-error verify-error; do
+  mk
+  cat > "$T/bin/find" << 'EOF'
+#!/bin/sh
+if [ "$1" = "$EMPTY_TRASH_TEST_DIRS/files" ]; then
+  case "$FIND_STEP $*" in
+    leftover*' -exec rm '*) exit 0 ;;
+    delete-error*' -exec rm '*) /usr/bin/find "$@"; exit 1 ;;
+    verify-error*' -print0') exit 1 ;;
+  esac
+fi
+exec /usr/bin/find "$@"
+EOF
+  chmod +x "$T/bin/find"
+  xdg="$T/home/Trash"
+  out=$(FIND_STEP="$step" EMPTY_TRASH_TEST_DIRS="$xdg" pty y "$E" local)
+  ck "$step keeps restore records" \
+    "$(grep -c 'prompts=1 rc=1' <<< "$out") $(test -f "$xdg/info/a.txt.trashinfo" && echo kept)" "1 kept"
+done
+
+mk
+mkdir "$T/sym/Trash/info"
+echo "[Trash Info]" > "$T/sym/Trash/info/precious.trashinfo"
+out=$(EMPTY_TRASH_TEST_DIRS="$T/sym/Trash:$T/home/Trash" pty y "$E" local)
+ck "a skipped files symlink keeps its records while another trash can be emptied" \
+  "$(grep -c 'prompts=1 rc=1' <<< "$out") $([[ -f $T/sym/Trash/info/precious.trashinfo && ! -e $T/home/Trash/info/a.txt.trashinfo ]] && echo safe)" "1 safe"
 
 mk
 mv "$T/home/Trash/directorysizes" "$T/cache"

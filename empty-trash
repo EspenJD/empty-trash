@@ -145,7 +145,7 @@ find_items() {
   local d=$1 s roots=()
   shift
   if [[ $d =~ $RE_FLAT ]]; then
-    run find "$d" -mindepth 1 -maxdepth 1 ! -name .DS_Store "$@" 2> /dev/null
+    run find "$d" -mindepth 1 -maxdepth 1 ! \( -name .DS_Store -type f \) "$@" 2> /dev/null
     return
   fi
   run test -r "$d" && run test -x "$d" || return 1
@@ -192,18 +192,15 @@ summarize() {
     }'
 }
 
-empty_dir() {
-  local d=$1 s failed=0
+# Only after deletion and verification have both succeeded for this XDG trash.
+empty_metadata() {
+  local d=$1 failed=0
   shift
-  if [[ $d =~ $RE_FLAT ]]; then
-    run find "$d" -mindepth 1 -maxdepth 1 -exec "$@" -- {} + 2> /dev/null
-    return
+  if run test -d "$d/info" && ! run test -L "$d/info"; then
+    # find_items skips missing and symlinked roots. Neither proves files/ was emptied.
+    run test -d "$d/files" && ! run test -L "$d/files" || return 1
+    run find "$d/info" -mindepth 1 -maxdepth 1 -exec "$@" -- {} + 2> /dev/null || failed=1
   fi
-  for s in files info expunged; do
-    run test -d "$d/$s" 2> /dev/null || continue
-    run test -L "$d/$s" 2> /dev/null && continue
-    run find "$d/$s" -mindepth 1 -maxdepth 1 -exec "$@" -- {} + 2> /dev/null || failed=1
-  done
   run rm -f -- "$d/directorysizes" 2> /dev/null || failed=1
   return "$failed"
 }
@@ -245,7 +242,7 @@ worker_list() {
 }
 
 worker_empty() {
-  local kind d n left=0 denied=0 with_sudo=$use_sudo del=(rm -rf)
+  local kind d n failed left=0 denied=0 with_sudo=$use_sudo del=(rm -rf)
   if ((use_sudo)) && ! sudo -n true 2> /dev/null; then
     echo "  sudo access expired. Run again to review the list."
     echo "@@ 0 1"
@@ -260,13 +257,19 @@ worker_empty() {
   while IFS=$'\t' read -r kind d; do
     [[ $kind == error ]] && denied=1
     [[ $kind == ok ]] || continue
-    empty_dir "$d" "${del[@]}" || denied=1
+    failed=0
+    find_items "$d" -exec "${del[@]}" -- {} + || failed=1
     # Count NUL terminators, so embedded newlines never inflate this count.
     if ! n=$(find_items "$d" -print0 | LC_ALL=C tr -cd '\000' | wc -c); then
       denied=1
       continue
     fi
     left=$((left + n))
+    if ((failed)); then
+      denied=1
+    elif ((n == 0)) && [[ $d =~ $RE_XDG ]]; then
+      empty_metadata "$d" "${del[@]}" || denied=1
+    fi
   done < <(valid_dirs)
   if ((left > 0)); then
     echo "  Still there: $(items "$left") (locked, in use, or only root can delete them)."
@@ -412,17 +415,16 @@ call() {
   ssh "${opts[@]}" -- "$target" "bash -s -- __worker $mode $word" < "$SELF"
 }
 
-# ask TARGET MODE SUDO: prints the worker's lines, keeps the numbers in $answer.
+# Stream ordinary lines to the original stdout (fd 3). With pipefail, a failed
+# call invalidates the captured answer even if the last line was incomplete.
 answer=''
 ask() {
   local line
-  answer=''
-  while IFS= read -r line; do
-    if [[ $line == '@@ '* ]]; then answer=${line#@@ }; else printf '%s\n' "$line"; fi
-  done < <(call "$@" || echo "@@ failed")
-  # A transport failure after the summary must invalidate the reply.
+  answer=$(call "$@" | while IFS= read -r line; do
+    if [[ $line == '@@ '* ]]; then printf '%s\n' "${line#@@ }"; else printf '%s\n' "$line" >&3; fi
+  done) || return 1
   if [[ $2 == list ]]; then [[ $answer =~ $RE_LIST ]]; else [[ $answer =~ $RE_EMPTY ]]; fi
-}
+} 3>&1
 
 do_target() {
   local target=$1 with_sudo=$2 where kib count denied left reply
